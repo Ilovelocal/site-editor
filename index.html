@@ -1000,8 +1000,22 @@ function resolveRelative(base, ref){
   }
   return out.join('/');
 }
+/* The one place a reference in the markup is turned into a key for the files
+   we opened, so it is the one place the two spellings of the same path have to
+   meet. A site built for Cloudflare Pages writes its references from the site
+   root -- href="/style.css", src="/assets/hero.webp" -- while a folder is read
+   and keyed by the path inside it, with no leading slash. Stripping it here
+   was missing, so the editor read every file and then failed every lookup: the
+   page opened as unstyled text with a broken icon where each photo should be,
+   and the log cheerfully reported the stylesheet and all 17 images as opened.
+
+   A real URL and a protocol-relative //cdn reference keep their leading
+   slashes: callers test for those right after calling this, to leave anything
+   hosted elsewhere alone, and that test has to still work. */
 function normalizePath(x){
-  return String(x||'').replace(/^\.\//,'').split(/[?#]/)[0];
+  const s = String(x||'').split(/[?#]/)[0];
+  if(/^([a-z][a-z0-9+.-]*:|\/\/)/i.test(s)) return s;
+  return s.replace(/^\.\//,'').replace(/^\/+/,'');
 }
 
 /* Fold every external stylesheet into the document. */
@@ -4738,6 +4752,49 @@ function runTests(){
       for(const k of ['img','bg','css']) if(!kinds.includes(k)) throw new Error('missed ' + k);
       return r.slots.length + ' slots: ' + kinds.join(', ');
     });
+
+    /* The Alcove site opened as plain text with a broken icon for every photo.
+       Nothing was wrong with it: it referenced its own files from the site
+       root, the way a site built for Pages does, and every lookup here missed
+       by one leading slash. The CDN stylesheet in this fixture is load-bearing
+       too -- the fix must not start treating a //host reference as a local
+       file and reporting it as missing. */
+    T('A site that references its own files from the root finds them', ()=>{
+      const saveA = S.assets, saveP = S.project, saveN = S.page;
+      try{
+        const html = '<!DOCTYPE html><html><head>'
+          + '<link rel="stylesheet" href="/style.css">'
+          + '<link rel="stylesheet" href="//fonts.example.com/f.css">'
+          + '</head><body><img src="/assets/hero.webp" alt="Hero">'
+          + '<script src="/script.js"><\/script></body></html>';
+        const bytes = U.utf8('IMG'), h = U.sha1(bytes);
+        S.assets = Object.create(null);
+        S.assets[h] = {mime:'image/webp', b64:U.bytesToB64(bytes), bytes:bytes.length,
+                       name:'hero', slug:'hero', from:'page'};
+        const p = newProject(null, 'fixture');
+        addSheet(p, 'style.css', 'body{color:#123456}');
+        addScript(p, 'script.js', 'window.__ran = 1;');
+        p.srcFiles['assets/hero.webp'] = h;
+        const n = addPage(p, 'index.html', html);
+        indexSource(p.pages[n]);
+        S.project = p; S.page = 'index.html';
+        const r = build(pageView(p, 'index.html'), S.assets, 'preview');
+        if(r.problems.length) throw new Error(r.problems[0].msg);
+        /* What the client would see, not how it was arranged. An earlier draft
+           of this check looked for the data-sheet marker inlineSheets leaves
+           on the <style> it creates; that attribute does not survive
+           serialisation, so the check failed while the page was in fact
+           perfect. Assert the stylesheet's own rule, the script's own code and
+           the resolved picture instead -- those are the three things that were
+           missing on screen. */
+        if(!/color:#123456/.test(r.html)) throw new Error('/style.css never reached the page');
+        if(!/window\.__ran/.test(r.html)) throw new Error('/script.js never reached the page');
+        if(/src="\/assets\/hero\.webp"/.test(r.html)) throw new Error('the image was left unresolved');
+        if(!/data:image\/webp/.test(r.html)) throw new Error('the image did not resolve to its file');
+        if(!/fonts\.example\.com/.test(r.html)) throw new Error('the CDN stylesheet was swallowed');
+        return 'root-absolute css, js and image all resolved; cdn untouched';
+      } finally { S.assets = saveA; S.project = saveP; S.page = saveN; }
+    });
     T('Lists page colors ranked by how often they appear', ()=>{
       const r = build(P(), S.assets, 'preview');
       const keys = r.colors.map(c=>c.hex);
@@ -5713,7 +5770,16 @@ function showTests(){
     const c1 = el('td', r.pass ? 'p' : 'f', r.pass ? '✓' : '✕');
     const c2 = el('td');
     c2.append(el('div', null, r.name));
-    if(r.detail) c2.append(el('div','sub', r.detail)).lastChild.style.cssText = 'font:11px/1.4 var(--mono);color:var(--ink-3)';
+    /* append() returns undefined, so chaining .lastChild off it threw here and
+       took the whole results dialog with it: every check that returns a detail
+       string -- nearly all of them -- made Self-test die silently before it
+       could open, leaving the chip on its placeholder. The checks themselves
+       were running fine the whole time; nobody could see them. */
+    if(r.detail){
+      const d = el('div','sub', r.detail);
+      d.style.cssText = 'font:11px/1.4 var(--mono);color:var(--ink-3)';
+      c2.append(d);
+    }
     tr.append(c1, c2);
     rows.append(tr);
   }
